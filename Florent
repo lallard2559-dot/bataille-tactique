@@ -1,0 +1,252 @@
+// UI + logique client pour ÉVOLUTIONS (prototype)
+// Ce client reçoit la "vue privée" (ta main) + un "snapshot public" (plateau adverse, deck count, tour).
+
+let ws = null;
+let PID = null;
+let ROOM = null;
+
+let selectedCardId = null;
+let mode = null; // "replaceActive" | "evolveTarget" | "spellTarget" | null
+let pending = {}; // infos de ciblage
+
+// Cache minimal de la base de cartes : le serveur ne l'envoie pas (pour rester léger).
+// On embarque juste un petit dictionnaire "name/type/text" via une copie JSON statique.
+const CARD_DB = {};
+const WEAPON_DB = {};
+
+(async function loadDb(){
+  // Définition embarquée : on récupère depuis un fichier généré côté serveur (option simple: fetch /cards.json)
+  try{
+    const r = await fetch("/cards_db.json");
+    const db = await r.json();
+    for (const c of db.cards) CARD_DB[c.id] = c;
+    for (const w of db.weapons) WEAPON_DB[w.id] = w;
+  } catch(e){
+    console.error(e);
+  }
+})();
+
+function $(id){return document.getElementById(id)}
+
+function setStatus(txt){ $("status").textContent = txt; }
+
+function showError(txt){
+  const el = $("errors");
+  el.textContent = txt || "";
+  el.style.color = txt ? "var(--danger)" : "var(--muted)";
+}
+
+function connect(){
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host);
+  ws.onopen = () => setStatus("Connecté");
+  ws.onclose = () => setStatus("Déconnecté");
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "hello"){
+      PID = msg.pid;
+      $("youName").textContent = "Toi ("+PID+")";
+      return;
+    }
+    if (msg.type === "error"){
+      showError(msg.error);
+      return;
+    }
+    if (msg.type === "room_joined"){
+      ROOM = msg.room;
+      $("roomLabel").textContent = "Code de partie : " + ROOM;
+      $("readyBtn").disabled = false;
+      showError("");
+      return;
+    }
+    if (msg.type === "ready_state"){
+      $("readyBtn").textContent = "Prêt·e ("+msg.ready.length+"/2)";
+      return;
+    }
+    if (msg.type === "state"){
+      render(msg);
+      return;
+    }
+    if (msg.type === "info"){
+      showError(msg.message);
+      return;
+    }
+  };
+}
+
+function send(obj){
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify(obj));
+}
+
+$("createBtn").onclick = () => send({type:"create_room"});
+$("joinBtn").onclick = () => send({type:"join_room", room: $("roomInput").value});
+$("readyBtn").onclick = () => send({type:"ready"});
+$("endTurnBtn").onclick = () => {
+  selectedCardId = null; mode = null; pending = {};
+  send({type:"end_turn"});
+};
+
+
+function fmtTime(ms){
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+}
+
+function cardName(id){
+  const m = cardMeta(id);
+  return m && m.name ? m.name : id;
+}
+function weaponName(id){
+  const m = weaponMeta(id);
+  return m && m.name ? m.name : id;
+}
+
+function describeLogEntry(e){
+  const who = e.pid ? e.pid : "";
+  switch(e.type){
+    case "draw": return `${who} pioche ${e.n} carte(s).`;
+    case "place": return `${who} place : ${cardName(e.cardId)}.`;
+    case "spell": return `${who} joue un sort : ${cardName(e.cardId)}.`;
+    case "evolve": return `${who} fait évoluer ${cardName(e.from)} → ${cardName(e.to)}.`;
+    case "evolveWeapon": return `${who} améliore son arme : ${cardName(e.cardId)}.`;
+    case "done": return `${who} ne peut plus placer et devient terminé.`;
+    case "finish": return `🏁 Fin de partie. Gagnant : ${e.winner}.`;
+    default: return JSON.stringify(e);
+  }
+}
+
+function renderLog(pub){
+  const el = $("log");
+  if (!el) return;
+  const tail = pub.logTail || [];
+  el.innerHTML = "";
+  for (const e of tail){
+    const div = document.createElement("div");
+    div.className = "entry";
+    const t = e.t ? fmtTime(e.t) : "";
+    div.innerHTML = `<span class="t">${t}</span><span class="who">${describeLogEntry(e)}</span>`;
+    el.appendChild(div);
+  }
+  el.scrollTop = el.scrollHeight;
+}
+
+function cardMeta(id){
+  return CARD_DB[id] || {id, name:id, type:"?", text:""};
+}
+function weaponMeta(id){
+  return WEAPON_DB[id] || {id, name:id, text:""};
+}
+
+function isMyTurn(publicState){
+  return publicState.turnPlayerId === PID;
+}
+
+function render(stateMsg){
+  const pub = stateMsg.public;
+  const you = stateMsg.you;
+
+  // Résultat
+  if (pub.state === "finished"){
+    $("results").style.display = "block";
+    $("resultsText").textContent = JSON.stringify(pub.finalScores, null, 2);
+  }
+
+  // Tour + boutons
+  const myTurn = isMyTurn(pub) && !you.done && pub.state === "playing";
+  $("endTurnBtn").disabled = !myTurn;
+
+  $("turnInfo").textContent = pub.state === "playing"
+    ? (myTurn ? "✅ Ton tour" : ("⏳ Tour de " + pub.turnPlayerId))
+    : "🏁 Partie terminée";
+
+  // Adversaire = l’autre id
+  const oppId = Object.keys(pub.players).find(x => x !== PID);
+  const opp = pub.players[oppId];
+
+  $("oppName").textContent = "Adversaire (" + oppId + ")" + (opp.done ? " • terminé" : "");
+  $("oppWeapon").textContent = "Arme : " + weaponMeta(opp.weaponId).name + " — " + weaponMeta(opp.weaponId).text;
+  $("oppHandInfo").textContent = `Main: ${opp.handCount} • Actives: ${opp.actives.length} • Deck: ${pub.deckCount}`;
+
+  $("youName").textContent = "Toi ("+PID+")" + (you.done ? " • terminé" : "");
+  $("youWeapon").textContent = "Arme : " + weaponMeta(you.weaponId).name + " — " + weaponMeta(you.weaponId).text;
+  $("youHandInfo").textContent = `Main: ${you.hand.length}/12 • Actives: ${you.actives.length}/7 • Deck: ${pub.deckCount}`;
+
+  renderActives("oppActives", opp.actives, opp.locks, false, oppId, pub);
+  renderActives("youActives", you.actives, you.locks, myTurn, PID, pub);
+
+  // Journal
+  renderLog(pub);
+
+  // Main
+  const hand = $("hand");
+  hand.innerHTML = "";
+  for (const cid of you.hand){
+    const m = cardMeta(cid);
+    const div = document.createElement("div");
+    div.className = "card" + (cid === selectedCardId ? " selected" : "");
+    div.innerHTML = `<div class="name">${m.name}</div>
+                     <div class="type">${m.type}</div>
+                     <div class="text">${m.text}</div>`;
+    div.onclick = () => {
+      if (!myTurn) return;
+      selectedCardId = (selectedCardId === cid ? null : cid);
+      mode = null;
+      pending = {};
+      render(stateMsg);
+    };
+    hand.appendChild(div);
+  }
+}
+
+function renderActives(containerId, actives, locks, clickable, ownerId, pub){
+  const el = $(containerId);
+  el.innerHTML = "";
+
+  // 7 slots fixes (pour ressembler à une rangée)
+  for (let i=0;i<7;i++){
+    const cid = actives[i];
+    const slot = document.createElement("div");
+    slot.className = "slot";
+    if (clickable) slot.classList.add("clickable");
+    const locked = (locks && locks.oppSlots && locks.oppSlots.includes(i));
+    if (locked) slot.classList.add("locked");
+
+    if (cid){
+      const m = cardMeta(cid);
+      slot.innerHTML = `<div class="name">${m.name}</div><div class="text">${m.text}</div>`;
+    } else {
+      slot.innerHTML = `<div class="text">[slot ${i+1}]</div>`;
+    }
+
+    slot.onclick = () => {
+      if (!clickable) return;
+      if (!selectedCardId) return;
+
+      const cm = cardMeta(selectedCardId);
+      if (cm.type === "Support" || cm.type === "Companion" || cm.type === "Aura"){
+        // placement : si plein => remplacer slot cliqué
+        send({ type:"play", cardId:selectedCardId, replaceIndex: i });
+        selectedCardId = null;
+        return;
+      }
+      if (cm.type === "Evolution"){
+        // évolution : cible = slot
+        send({ type:"play", cardId:selectedCardId, targetIndex: i });
+        selectedCardId = null;
+        return;
+      }
+      if (cm.type === "Spell"){
+        // sorts ciblés (simple): si sort demande target, on envoie la cible
+        send({ type:"play", cardId:selectedCardId, targetPlayerId: ownerId, targetIndex: i });
+        selectedCardId = null;
+        return;
+      }
+    };
+
+    el.appendChild(slot);
+  }
+}
+
+connect();
+npm install
+npm start
